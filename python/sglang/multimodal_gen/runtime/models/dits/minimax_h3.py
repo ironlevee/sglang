@@ -1935,6 +1935,34 @@ class MiniMaxH3FinalLayer(nn.Module):
         return self._project(h)
 
 
+def _quant_config_leaves_adaln_unquantized(
+    quant_config: QuantizationConfig | None, arch: MiniMaxH3DiTArchConfig
+) -> bool:
+    """True when ``adaln_proj.linear`` would load as plain bf16 under ``quant_config``.
+
+    The AdaLN cache replaces those projections with precomputed outputs, so it
+    only needs *them* unquantized; the attention and MLP GEMMs may run through
+    any online method. ``None`` trivially qualifies. ``convrot_int8`` skips a
+    layer whose input width its rotation group does not divide (H3's
+    time_embed_dim=2688 against its default group), and every method honours
+    an explicit ignore list. Anything else is treated as quantizing them.
+    """
+    if quant_config is None:
+        return True
+    probe = "blocks.0.adaln_proj.linear"
+    ignored = getattr(quant_config, "ignored_layers", None) or ()
+    if any(pattern in probe for pattern in ignored):
+        return True
+    if quant_config.get_name() == "convrot_int8":
+        markers = getattr(quant_config, "layer_markers", None)
+        if markers is not None:
+            # a serialized checkpoint marks exactly the layers it quantized
+            return probe not in (getattr(quant_config, "_serialized_group_sizes", None) or {})
+        group_size = getattr(quant_config, "group_size", None)
+        return bool(group_size) and arch.time_embed_dim % group_size != 0
+    return False
+
+
 def _reject_adaln_lora(names: list[str]) -> None:
     """Reject LoRA names touching adaln_proj; callers gate on cache mode.
 
@@ -2211,9 +2239,13 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         arch = self.config
         if (
             adaln_cache_path is not None or adaln_weight_files is not None
-        ) and quant_config is not None:
+        ) and not _quant_config_leaves_adaln_unquantized(quant_config, arch):
             raise ValueError(
-                "MiniMax H3 AdaLN cache is only compatible with unquantized weights"
+                "MiniMax H3 AdaLN cache needs unquantized adaln_proj weights; "
+                f"{quant_config.get_name()} would quantize them. Use an online "
+                "method that skips them (convrot_int8 does: its rotation groups "
+                f"do not divide time_embed_dim={arch.time_embed_dim}) or add "
+                "'adaln_proj' to --quantization-ignored-layers"
             )
         if arch.adaln_curve_grid is not None and (
             adaln_cache_path is not None or adaln_weight_files is not None
