@@ -103,6 +103,13 @@ DEFAULT_MIN_SEQ_LEN = 4096
 # Keep the established BF16 kernel as the default. ``sage_fp8`` is explicit
 # until its model-level quality/performance envelope has been validated.
 DEFAULT_COMPUTE_MODE = "bf16"
+DEFAULT_DENSE_BACKEND = "fa"
+# ``dense_backend`` values -> the backend that serves the dense region.
+SUBBLOCK_DENSE_BACKENDS: dict[str, AttentionBackendEnum] = {
+    "fa": AttentionBackendEnum.FA,
+    "torch_sdpa": AttentionBackendEnum.TORCH_SDPA,
+    "fp8_fa_sm120": AttentionBackendEnum.FP8_FA_SM120,
+}
 # Caps the [H, Gq, Gk] routing scores and block index of one call at 2 GiB each;
 # larger calls (e.g. every head on one GPU at long sequences) are split by heads.
 _MAX_ROUTED_BLOCK_PAIRS = 2**29
@@ -413,6 +420,13 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
     n_q: int
     min_seq_len: int
     compute_mode: str
+    # Kernel for the region the schedule keeps dense (the first
+    # ``skip_first_steps`` denoise steps, the first ``skip_first_layers`` DiT
+    # layers, sequences under ``min_seq_len``). ``fa`` is the platform's dense
+    # FlashAttention (Torch SDPA on SM12.x); ``fp8_fa_sm120`` runs the SM120 FP8
+    # kernel there, which is approximate (about 5% relative RMS per call) but
+    # 2.3x faster than BF16 at MiniMax-H3's 74k-token shape on an RTX 5090.
+    dense_backend: str
 
     @classmethod
     def from_server_args(cls) -> SubBlockSparseSchedule:
@@ -436,6 +450,7 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
             n_q=int(config.get("n_q", DEFAULT_N_Q)),
             min_seq_len=int(config.get("min_seq_len", DEFAULT_MIN_SEQ_LEN)),
             compute_mode=compute_mode,
+            dense_backend=str(config.get("dense_backend", DEFAULT_DENSE_BACKEND)),
         )
         if not 0.0 <= schedule.sparsity < 1.0:
             raise ValueError(
@@ -450,6 +465,11 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
             raise ValueError(
                 "subblock compute_mode must be 'bf16' or 'sage_fp8', got "
                 f"{schedule.compute_mode!r}"
+            )
+        if schedule.dense_backend not in SUBBLOCK_DENSE_BACKENDS:
+            raise ValueError(
+                "subblock dense_backend must be one of "
+                f"{sorted(SUBBLOCK_DENSE_BACKENDS)}, got {schedule.dense_backend!r}"
             )
         return schedule
 
@@ -518,20 +538,31 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
             )
 
     def _build_dense_impl(self, *, causal: bool) -> AttentionImpl:
-        """Flash attention, used wherever the schedule excludes sparsity."""
+        """The dense kernel used wherever the schedule excludes sparsity.
+
+        ``dense_backend`` picks it: ``fa`` (default) is the platform's dense
+        FlashAttention, ``fp8_fa_sm120`` the SM120 FP8 kernel.
+        """
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
         )
 
+        selected = SUBBLOCK_DENSE_BACKENDS[self.schedule.dense_backend]
         backend = get_attn_backend(
             self.head_size,
             torch.bfloat16,
             supported_attention_backends={
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.TORCH_SDPA,
+                AttentionBackendEnum.FP8_FA_SM120,
             },
-            selected_attention_backend=AttentionBackendEnum.FA,
+            selected_attention_backend=selected,
         )
+        if self.layer_enabled and selected is not AttentionBackendEnum.FA:
+            logger.info_once(
+                f"SubBlock sparse attention: dense region served by "
+                f"{self.schedule.dense_backend}"
+            )
         return backend.get_impl_cls()(
             num_heads=self.num_heads,
             head_size=self.head_size,

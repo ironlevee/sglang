@@ -95,6 +95,7 @@ rejected.
 | `skip_first_layers` | 0 | leading DiT blocks kept dense |
 | `min_seq_len` | 4096 | shorter sequences run dense |
 | `compute_mode` | `"bf16"` | compute path: `"bf16"` or architecture-dispatched `"sage_fp8"` |
+| `dense_backend` | `"fa"` | kernel for the region the schedule keeps dense (first `skip_first_steps` steps, first `skip_first_layers` layers, short sequences): `"fa"`, `"torch_sdpa"`, or `"fp8_fa_sm120"` (SM120 FP8, approximate, 2.3x the BF16 kernel at MiniMax-H3 74k tokens) |
 
 `compute_mode="sage_fp8"` is the stable public name, not a promise that every
 architecture quantizes every operand identically. On SM90 it calls

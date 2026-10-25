@@ -182,12 +182,48 @@ class TestSubBlockSparseSchedule(unittest.TestCase):
             schedule = SubBlockSparseSchedule.from_server_args()
         self.assertEqual(schedule.n_k, 4)
 
+    def test_dense_backend_defaults_to_flash_attention(self):
+        with _patch_schedule({}):
+            schedule = SubBlockSparseSchedule.from_server_args()
+        self.assertEqual(schedule.dense_backend, "fa")
+
+    def test_dense_backend_selects_the_dense_region_kernel(self):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
+            SubBlockSparseAttentionImpl,
+        )
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        for name, expected in (
+            ("fa", AttentionBackendEnum.FA),
+            ("torch_sdpa", AttentionBackendEnum.TORCH_SDPA),
+            ("fp8_fa_sm120", AttentionBackendEnum.FP8_FA_SM120),
+        ):
+            backend = Mock()
+            backend.get_impl_cls.return_value = Mock(return_value=Mock(name="dense_impl"))
+            with (
+                self.subTest(dense_backend=name),
+                _patch_schedule({"dense_backend": name}),
+                patch(
+                    "sglang.multimodal_gen.runtime.layers.attention.selector.get_attn_backend",
+                    return_value=backend,
+                ) as get_backend,
+            ):
+                # token refiner prefix: outside the DiT stack, so no router is built
+                impl = SubBlockSparseAttentionImpl(
+                    num_heads=4, head_size=128, prefix="token_refiner.blocks.0.attn"
+                )
+            self.assertIs(impl.dense_impl, backend.get_impl_cls.return_value.return_value)
+            kwargs = get_backend.call_args.kwargs
+            self.assertIs(kwargs["selected_attention_backend"], expected)
+            self.assertIn(AttentionBackendEnum.FP8_FA_SM120, kwargs["supported_attention_backends"])
+
     def test_rejects_out_of_range_values(self):
         for config in (
             {"sparsity": 1.0},
             {"n_k": 3},
             {"skip_first_steps": -1},
             {"compute_mode": "fp8"},
+            {"dense_backend": "sage_attn"},
         ):
             with self.subTest(config=config), _patch_schedule(config):
                 with self.assertRaises(ValueError):
