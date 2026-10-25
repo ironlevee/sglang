@@ -460,6 +460,11 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_offload_prefetch_size: float = 0.0
     # If set, keep this many DiT layers resident on GPU
     dit_layerwise_resident_layers: float = 0.0
+    # Decoder tiles (and temporal windows) a VAE decodes in one forward where the
+    # pipeline supports batching. None keeps the pipeline's own default, which
+    # --performance-mode memory lowers to one tile; an explicit value wins there
+    # too, for a decoder that is resident anyway.
+    vae_decoder_tile_batch: int | None = None
     # Which layers those are: the leading ones, or spread evenly over the stack.
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
@@ -2806,6 +2811,17 @@ class ServerArgs(DisaggServerArgsMixin):
             help="The size of prefetch for dit-layerwise-offload. If the value is between 0.0 and 1.0, it is treated as a ratio of the total number of layers. If the value is >= 1, it is treated as the absolute number of layers. 0.0 means prefetch 1 layer (lowest memory). Values above 0.5 might have peak memory close to no offload but worse performance.",
         )
         parser.add_argument(
+            "--vae-decoder-tile-batch",
+            type=int,
+            default=ServerArgs.vae_decoder_tile_batch,
+            help="How many video-VAE decoder tiles share one decoder forward on "
+            "pipelines that batch tiles (MiniMax-H3: 0 = all tiles). Unset keeps "
+            "the pipeline default; --performance-mode memory otherwise lowers it "
+            "to one tile per forward, which is the right call for a streamed "
+            "decoder but leaves a fully resident one running one small forward "
+            "per tile. Costs activation memory in proportion to the batch.",
+        )
+        parser.add_argument(
             "--dit-layerwise-resident-layers",
             type=float,
             default=ServerArgs.dit_layerwise_resident_layers,
@@ -3933,6 +3949,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "We do not recommend --dit-offload-prefetch-size to be between 0.5 and 1.0"
             )
 
+        if self.vae_decoder_tile_batch is not None and self.vae_decoder_tile_batch < 0:
+            raise ValueError("vae_decoder_tile_batch must be non-negative (0 = all tiles)")
         # validate dit_layerwise_resident_layers (same ratio/absolute convention)
         if self.dit_layerwise_resident_layers < 0.0:
             raise ValueError("dit_layerwise_resident_layers must be non-negative")

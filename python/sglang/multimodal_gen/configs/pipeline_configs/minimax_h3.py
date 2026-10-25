@@ -226,14 +226,26 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 f"the strict 4xH200 fl2va deployment; mismatches: {mismatches}"
             )
 
+    def apply_decode_batch_policy(self, server_args) -> None:
+        """Decoder tiles per forward: explicit --vae-decoder-tile-batch, else the tier default.
+
+        Batched decoder tiles add activations on top of the resident decoder, so
+        --performance-mode memory keeps the one-tile recipe at every quality tier
+        unless the deployment asked for a batch explicitly: a decoder pinned fully
+        resident has the headroom during decode that the DiT phase does not.
+        """
+        explicit = getattr(server_args, "vae_decoder_tile_batch", None)
+        if explicit is not None:
+            self.vae_config.decoder_tile_batch = int(explicit)
+        if server_args.performance_mode == "memory":
+            if explicit is None:
+                self.vae_config.decoder_tile_batch = 1
+            self.vae_config.window_batch = 1
+
     def validate_server_args(self, server_args) -> None:
         # Reject known-inexact VAE modes before any large component download.
         self.vae_config.resolved_parallel_decode_mode()
-        if server_args.performance_mode == "memory":
-            # Batched decoder tiles add activations on top of the resident
-            # decoder; memory mode keeps the one-tile recipe at every tier.
-            self.vae_config.decoder_tile_batch = 1
-            self.vae_config.window_batch = 1
+        self.apply_decode_batch_policy(server_args)
         if current_platform.is_mps():
             required_components = (
                 "transformer",
