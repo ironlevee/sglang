@@ -43,6 +43,7 @@ from typing import Any
 import msgspec
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
     AttentionImpl,
@@ -279,6 +280,7 @@ def _sm120_sage_fp8_sparse_attention(
     quantize, attention = _load_sm120_sage_ops()
     q_hnd, k_hnd, v_hnd = (x.transpose(1, 2).contiguous() for x in (q, k, v))
     quantized = quantize(q_hnd, k_hnd, v_hnd)
+    del q_hnd, k_hnd, v_hnd
     out = attention(
         *quantized,
         q2k_block_index.contiguous(),
@@ -591,17 +593,24 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
         v: torch.Tensor,
         *,
         sparse_query_block_mask: torch.Tensor | None = None,
+        destination: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Q ``[1, Sq, H, 128]`` against K/V ``[1, Sk, H, 128]``."""
         block_pairs = -(-q.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE) * -(
             -k.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE
         )
         heads_per_call = max(1, _MAX_ROUTED_BLOCK_PAIRS // block_pairs)
+        # Routing scores alone undercount SM120's contiguous Q/K/V copies,
+        # quantized activations and output. Each head still sees every token.
+        if envs.MINIMAX_H3_LONG_CLIP and self.schedule.compute_mode == "sage_fp8":
+            heads_per_call = min(heads_per_call, 8)
         if q.shape[2] <= heads_per_call:
             return self._sparse_attention_heads(
                 q, k, v, sparse_query_block_mask=sparse_query_block_mask
             )
-        out = torch.empty_like(q)
+        # In packed mode write each group directly into the preallocated
+        # output. A second [S, H, D] buffer can cost over 3 GiB at 30 s.
+        out = torch.empty_like(q) if destination is None else destination
         for start in range(0, q.shape[2], heads_per_call):
             heads = slice(start, start + heads_per_call)
             out[:, :, heads] = self._sparse_attention_heads(
@@ -780,12 +789,18 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                     if (start, stop) == segments[0]
                     else None
                 )
+                destination = (
+                    out[start:stop].unsqueeze(0) if envs.MINIMAX_H3_LONG_CLIP else None
+                )
                 seg_out = self._sparse_attention(
                     q_seg,
                     k_seg,
                     v_seg,
                     sparse_query_block_mask=sparse_query_block_mask,
+                    destination=destination,
                 )
+                if seg_out is destination:
+                    continue
             else:
                 seg_out = self._dense_segment(q_seg, k_seg, v_seg)
             out[start:stop] = seg_out[0]

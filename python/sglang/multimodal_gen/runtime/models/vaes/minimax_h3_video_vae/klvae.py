@@ -736,6 +736,10 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         dropped_frames = 0
         decoded_count = 0
 
+        # Retain the full fallback for an unavailable or failed streaming
+        # encoder on the host. Only finalized windows need to stay on CUDA.
+        host_output = envs.MINIMAX_H3_LONG_CLIP and z.is_cuda
+
         def write_part(part, overlap=None):
             nonlocal dec, write_pos, logical_frames, dropped_frames
             part_frames = int(part.shape[2])
@@ -745,17 +749,30 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             if dec is None:
                 out_shape = list(part.shape)
                 out_shape[2] = output_frames
-                dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                dec = torch.empty(
+                    out_shape,
+                    dtype=part.dtype,
+                    device="cpu" if host_output else part.device,
+                )
 
             remaining = int(dec.shape[2]) - write_pos
             copy_frames = min(part_frames, max(0, remaining))
             if copy_frames > 0:
-                self._write_frames(
-                    dec, part, overlap, start=write_pos, count=copy_frames
-                )
+                target = dec[:, :, write_pos : write_pos + copy_frames]
+                if host_output:
+                    frames = part.new_empty(target.shape)
+                    self._write_frames(frames, part, overlap, start=0, count=copy_frames)
+                    # The streaming encoder can modify its borrowed slice.
+                    # Finish this copy first so fallback retains the raw values.
+                    target.copy_(frames)
+                else:
+                    self._write_frames(
+                        dec, part, overlap, start=write_pos, count=copy_frames
+                    )
+                    frames = target
                 write_pos += copy_frames
                 if on_frames is not None:
-                    on_frames(dec[:, :, write_pos - copy_frames : write_pos])
+                    on_frames(frames)
             dropped_frames += part_frames - copy_frames
 
         for i, clip_dec in self._iter_decoded_windows(z, z_head, z_tail, num_chunks):

@@ -183,6 +183,7 @@ def _diffusers_h3_checkpoint(
 _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
 _MPS_MLP_TOKEN_CHUNK_SIZE = 128
+_LONG_CLIP_MLP_ROWS = 16384
 # keep MPS activation chunks below the allocator high-watermark; CUDA keeps
 # its fused full-sequence projection
 _MPS_QKV_PROJECTION_TOKEN_CHUNK_SIZE = 128
@@ -1463,17 +1464,29 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not isinstance(x, tuple) and x.device.type == "mps":
+        # Each row is independent. Bound simultaneous gate/up and SiLU buffers
+        # without splitting the temporal attention context or changing precision.
+        if not isinstance(x, tuple) and (
+            x.device.type == "mps"
+            or (
+                x.is_cuda
+                and envs.MINIMAX_H3_LONG_CLIP
+                and x.shape[0] > _LONG_CLIP_MLP_ROWS
+                and not _accepts_mxfp8_input(self.fc2)
+            )
+        ):
+            rows = _LONG_CLIP_MLP_ROWS if x.is_cuda else _MPS_MLP_TOKEN_CHUNK_SIZE
             out = torch.empty_like(x)
-            for start in range(0, x.shape[0], _MPS_MLP_TOKEN_CHUNK_SIZE):
-                stop = min(start + _MPS_MLP_TOKEN_CHUNK_SIZE, x.shape[0])
+            for start in range(0, x.shape[0], rows):
+                stop = min(start + rows, x.shape[0])
                 hidden, _ = self.fc1(x[start:stop])
                 hidden = _silu_mul(hidden, reuse_input=self.reuse_fc1_activation)
                 chunk, _ = self.fc2(hidden)
                 out[start:stop].copy_(chunk)
                 del hidden, chunk
-                torch.mps.synchronize()
-                torch.mps.empty_cache()
+                if x.device.type == "mps":
+                    torch.mps.synchronize()
+                    torch.mps.empty_cache()
             return out
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):

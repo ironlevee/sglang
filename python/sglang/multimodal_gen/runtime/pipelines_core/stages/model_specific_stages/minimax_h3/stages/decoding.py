@@ -6,9 +6,6 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 
 import torch
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.memory_probe import (
-    measure_h3_phase,
-)
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
@@ -31,6 +28,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import Decodin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
     EncodeWhileDecoding,
     streamed_video_output_path,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.memory_probe import (
+    measure_h3_phase,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators as V,
