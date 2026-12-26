@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 
 import torch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.memory_probe import (
+    measure_h3_phase,
+)
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
@@ -436,9 +439,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
         if self.video_vae is None:
             raise RuntimeError("MiniMax H3 tasks require the video_vae output decoder")
         batch_size = int(visual_latent.shape[0])
-        audio_waveform, audio_sample_rate = self._decode_replica_audio(
-            audio_latent, server_args
-        )
+        with measure_h3_phase("audio"):
+            audio_waveform, audio_sample_rate = self._decode_replica_audio(
+                audio_latent, server_args
+            )
         output_audio_waveform = _canonical_output_audio_waveform(
             audio_waveform, batch_size=batch_size
         )
@@ -499,6 +503,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     decode_kwargs["on_frames"] = stream
                 try:
                     with (
+                        measure_h3_phase("video"),
                         use_vae_fast_path(
                             selected_video_vae,
                             quality_allows(batch.sampling_params.quality, "lossless"),
@@ -507,14 +512,16 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     ):
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)
                     if stream is not None:
-                        output_file_paths = stream.finish()
+                        with measure_h3_phase("encode_finish"):
+                            output_file_paths = stream.finish()
                 except BaseException:
                     if stream is not None:
                         stream.abort()
                     raise
                 if output_file_paths is None:
                     # callbacks borrow slices of decoded; only the final output owns it
-                    visual_frames = finish_frames(decoded, runtime_owned=True)
+                    with measure_h3_phase("finish_frames"):
+                        visual_frames = finish_frames(decoded, runtime_owned=True)
                 del decoded
 
         if visual_frames is not None:

@@ -12,6 +12,9 @@ from functools import partial
 from typing import Any
 
 import torch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.memory_probe import (
+    measure_h3_phase,
+)
 
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
@@ -822,6 +825,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 )
                 batch.rollout_trajectory_data = RolloutTrajectoryData()
             with (
+                measure_h3_phase("denoising"),
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
