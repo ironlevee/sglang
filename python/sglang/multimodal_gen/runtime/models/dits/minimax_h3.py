@@ -1210,7 +1210,9 @@ class MiniMaxH3Attention(nn.Module):
             del q, k, v
 
         results.reverse()
-        out = torch.empty_like(x)
+        # The block lent us its private normalization buffer. All projections
+        # have consumed it, and the residual lives in separate storage.
+        out = x
         for start in range(0, total, _LONG_CLIP_PROJECTION_ROWS):
             stop = min(start + _LONG_CLIP_PROJECTION_ROWS, total)
             joined = torch.cat([part[start:stop] for part in results], dim=-1)
@@ -1332,6 +1334,7 @@ class MiniMaxH3Attention(nn.Module):
         ulysses_active: bool = False,
         ring_active: bool = False,
         x_prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+        reuse_normalized_input: bool = False,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -1356,7 +1359,8 @@ class MiniMaxH3Attention(nn.Module):
             )
 
         if (
-            envs.MINIMAX_H3_GROUPED_ATTENTION
+            reuse_normalized_input
+            and envs.MINIMAX_H3_GROUPED_ATTENTION
             and envs.MINIMAX_H3_LONG_CLIP
             and x.is_cuda
             # Small head groups can change SDPA's reduction at short lengths.
@@ -1375,7 +1379,8 @@ class MiniMaxH3Attention(nn.Module):
         ):
             _minimax_h3_bind_attention_backend(self, x.dtype)
             if (
-                self._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+                self._attention_backend_enum
+                is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
                 and self._attention_impl.schedule.dense_backend == "torch_sdpa"
             ):
                 return self._forward_grouped_attention(
@@ -1561,7 +1566,9 @@ class MiniMaxH3MLP(nn.Module):
             quant_config.get_name() == "gguf"
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, reuse_normalized_input: bool = False
+    ) -> torch.Tensor:
         # Each row is independent. Bound simultaneous gate/up and SiLU buffers
         # without splitting the temporal attention context or changing precision.
         if not isinstance(x, tuple) and (
@@ -1574,7 +1581,14 @@ class MiniMaxH3MLP(nn.Module):
             )
         ):
             rows = _LONG_CLIP_MLP_ROWS if x.is_cuda else _MPS_MLP_TOKEN_CHUNK_SIZE
-            out = torch.empty_like(x)
+            reuse = (
+                reuse_normalized_input
+                and x.is_cuda
+                and envs.MINIMAX_H3_GROUPED_ATTENTION
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+            )
+            out = x if reuse else torch.empty_like(x)
             for start in range(0, x.shape[0], rows):
                 stop = min(start + rows, x.shape[0])
                 hidden, _ = self.fc1(x[start:stop])
@@ -1827,6 +1841,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         h = self.attn(
             h,
             x_prequant=h_prequant,
+            reuse_normalized_input=True,
             rope_cache=rope_cache,
             cu_seqlens=cu_seqlens,
             cu_seqlens_host=cu_seqlens_host,
@@ -1843,6 +1858,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             dtype=_BF16_DTYPE,
             allow_inplace=not self.preserve_input_for_cache_dit,
         )
+        del h
 
         residual = x
         if _accepts_mxfp8_input(self.mlp.fc1):
@@ -1867,7 +1883,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 dtype=_BF16_DTYPE,
                 fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
             )
-            h = self.mlp(h)
+            h = self.mlp(h, reuse_normalized_input=True)
         # `residual` is block-local here (see above), so this stays in-place
         # even while Cache-DiT is attached.
         return _modulate_gate(
@@ -2007,10 +2023,19 @@ class MiniMaxH3FinalLayer(nn.Module):
                 raise ValueError("MiniMax H3 AdaLN cache parameters are required")
             adaln_params = self.adaln_proj(adaln_input)
         shift, scale = adaln_params
-        if x.device.type == "mps":
+        if x.device.type == "mps" or (
+            x.is_cuda
+            and envs.MINIMAX_H3_LONG_CLIP
+            and envs.MINIMAX_H3_GROUPED_ATTENTION
+            and x.shape[0] >= 2 * _LONG_CLIP_PROJECTION_ROWS
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            # Keep fp32 projection precision without a full fp32 hidden state.
+            rows = _LONG_CLIP_PROJECTION_ROWS if x.is_cuda else _MPS_MLP_TOKEN_CHUNK_SIZE
             video = audio = None
-            for start in range(0, x.shape[0], _MPS_MLP_TOKEN_CHUNK_SIZE):
-                stop = min(start + _MPS_MLP_TOKEN_CHUNK_SIZE, x.shape[0])
+            for start in range(0, x.shape[0], rows):
+                stop = min(start + rows, x.shape[0])
                 h = _modulate_rmsnorm_scale_shift(
                     x[start:stop],
                     self.norm,
@@ -2034,8 +2059,9 @@ class MiniMaxH3FinalLayer(nn.Module):
                 video[start:stop].copy_(video_chunk)
                 audio[start:stop].copy_(audio_chunk)
                 del h, video_chunk, audio_chunk
-                torch.mps.synchronize()
-                torch.mps.empty_cache()
+                if x.device.type == "mps":
+                    torch.mps.synchronize()
+                    torch.mps.empty_cache()
             assert video is not None and audio is not None
             return video, audio
         h = _modulate_rmsnorm_scale_shift(

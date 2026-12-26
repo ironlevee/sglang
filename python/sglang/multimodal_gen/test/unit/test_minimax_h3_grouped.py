@@ -15,6 +15,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_att
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     MiniMaxH3Attention,
+    MiniMaxH3FinalLayer,
+    MiniMaxH3MLP,
     _LONG_CLIP_PROJECTION_ROWS,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -52,7 +54,9 @@ class TestGroupedAttention(unittest.TestCase):
         impl._step_enabled = lambda: sparse
         impl.softmax_scale = 128**-0.5
         impl.dense_impl = SDPAImpl(module.num_heads, 128, False, impl.softmax_scale)
-        impl.router = SubBlockRouter(n_k=4, n_q=4, block_size_k=64, budget_granularity=1)
+        impl.router = SubBlockRouter(
+            n_k=4, n_q=4, block_size_k=64, budget_granularity=1
+        )
         module._attention_impl = impl
         opts = {"device": "cuda", "dtype": torch.bfloat16}
         module.q_norm = torch.nn.RMSNorm(128, eps=1e-6, **opts)
@@ -90,7 +94,9 @@ class TestGroupedAttention(unittest.TestCase):
             with patch.dict(os.environ, MINIMAX_H3_GROUPED_ATTENTION="0"):
                 expected = module(x, **args)
             with patch.dict(os.environ, MINIMAX_H3_GROUPED_ATTENTION="1"):
-                actual = module(x, **args)
+                scratch = x.clone()
+                actual = module(scratch, reuse_normalized_input=True, **args)
+                self.assertEqual(actual.data_ptr() == scratch.data_ptr(), chunks > 1)
         expected_rows = [_LONG_CLIP_PROJECTION_ROWS] * chunks + [17]
         self.assertEqual(rows, [n + 17] + (expected_rows if chunks > 1 else [n + 17]))
         self.assertEqual(rows, projections)
@@ -98,6 +104,42 @@ class TestGroupedAttention(unittest.TestCase):
 
     def test_short_input_keeps_original_launch_shape(self):
         self.compare(False, chunks=1)
+
+    @torch.no_grad()
+    @patch.dict(os.environ, MINIMAX_H3_LONG_CLIP="1", MINIMAX_H3_GROUPED_ATTENTION="1")
+    def test_scratch_is_opt_in_and_partial_mlp_batch_is_preserved(self):
+        mlp = MiniMaxH3MLP.__new__(MiniMaxH3MLP)
+        torch.nn.Module.__init__(mlp)
+        mlp.fc1 = lambda t: (torch.cat([t, t + 1], dim=1), None)
+        mlp.fc2 = lambda h: (h * 2, None)
+        mlp.reuse_fc1_activation = False
+        x = torch.randn(2 * _LONG_CLIP_PROJECTION_ROWS + 17, 32, device="cuda")
+        scratch = x.clone()
+        expected = mlp(x)
+        self.assertTrue(torch.equal(x, scratch))
+        actual = mlp(scratch, reuse_normalized_input=True)
+        self.assertEqual(actual.data_ptr(), scratch.data_ptr())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @torch.no_grad()
+    @patch.dict(os.environ, MINIMAX_H3_LONG_CLIP="1")
+    def test_project_indexed_modalities_with_tail(self):
+        head = MiniMaxH3FinalLayer.__new__(MiniMaxH3FinalLayer)
+        torch.nn.Module.__init__(head)
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        head.norm = torch.nn.RMSNorm(32, eps=1e-6, **opts)
+        head._project = lambda h: (h[:, :8] * 2, h[:, 8:] + 1)
+        x = torch.randn(2 * _LONG_CLIP_PROJECTION_ROWS + 17, 32, **opts)
+        args = dict(
+            adaln_params=tuple(torch.randn(3, 32, **opts) for _ in range(2)),
+            adaln_input=None,
+            inverse_indices=torch.arange(len(x), device="cuda") % 3,
+        )
+        with patch.dict(os.environ, MINIMAX_H3_GROUPED_ATTENTION="0"):
+            expected = head(x, **args)
+        with patch.dict(os.environ, MINIMAX_H3_GROUPED_ATTENTION="1"):
+            actual = head(x, **args)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_dense_packed_segments(self):
         self.compare(False)
