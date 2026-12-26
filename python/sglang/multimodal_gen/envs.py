@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     MINIMAX_H3_VAE_DECODER_FUSED_NORM: bool = True
     MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM: bool = True
     MINIMAX_H3_LONG_CLIP: bool = False
+    MINIMAX_H3_GROUPED_ATTENTION: bool = False
     MINIMAX_H3_VAE_DECODER_STREAM_TEMPORAL_CAT: bool = True
     SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE: int = 4
     SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE: bool = True
@@ -481,6 +482,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Explicit per-process opt-in for long H3 jobs on memory-limited GPUs.
     "MINIMAX_H3_LONG_CLIP": _lazy_bool("MINIMAX_H3_LONG_CLIP"),
+    "MINIMAX_H3_GROUPED_ATTENTION": _lazy_bool("MINIMAX_H3_GROUPED_ATTENTION"),
     # MiniMax-H3 VAE: stitch temporal decode chunks into a preallocated output
     # as they finish instead of concatenating at the end.
     "MINIMAX_H3_VAE_DECODER_STREAM_TEMPORAL_CAT": lambda: (

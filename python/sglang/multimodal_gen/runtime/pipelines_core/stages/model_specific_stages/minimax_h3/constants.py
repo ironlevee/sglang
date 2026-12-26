@@ -28,7 +28,7 @@ MINIMAX_H3_PREPARED_REFERENCE_VIDEO_EXTRA_KEY = "minimax_h3_prepared_reference_v
 
 MINIMAX_H3_SUPPORTED_FPS = 24
 MINIMAX_H3_MIN_DURATION_SECONDS = 4.0
-MINIMAX_H3_MAX_DURATION_SECONDS = 30.0
+MINIMAX_H3_MAX_DURATION_SECONDS = 45.0
 
 # The short edge every published MiniMax recipe and every reference output uses.
 # The shape math itself is generic -- it scales the requested short edge by the

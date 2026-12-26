@@ -184,8 +184,9 @@ _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
 _MPS_MLP_TOKEN_CHUNK_SIZE = 128
 _LONG_CLIP_MLP_ROWS = 16384
-# keep MPS activation chunks below the allocator high-watermark; CUDA keeps
-# its fused full-sequence projection
+_LONG_CLIP_HEADS = 2
+_LONG_CLIP_PROJECTION_ROWS = 8192
+# Keep MPS activation chunks below the allocator high-watermark.
 _MPS_QKV_PROJECTION_TOKEN_CHUNK_SIZE = 128
 _MPS_ATTENTION_QUERY_TOKEN_CHUNK_SIZE = 128
 
@@ -1153,6 +1154,71 @@ class MiniMaxH3Attention(nn.Module):
                 qkv_rows // rows_per_scale_row,
             )
 
+    def _forward_grouped_attention(
+        self,
+        x: torch.Tensor,
+        *,
+        rope_cache: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...],
+        max_seqlen: int,
+        subblock_sparse_query_block_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run single-GPU H3 attention in independent head groups.
+
+        Keep packed document boundaries, RoPE positions and each head's entire
+        K/V span. Only the pointwise linear layers split the token dimension.
+        Free each group's Q/K/V before advancing and reassemble output rows
+        in head order, before the original output projection and its LoRA.
+        """
+        total = x.shape[0]
+        n = _LONG_CLIP_HEADS
+        logger.info_once(
+            f"H3 grouped attention: tokens={total} heads={self.num_heads} "
+            f"heads_per_group={n} projection_rows={_LONG_CLIP_PROJECTION_ROWS}"
+        )
+        groups = [
+            x.new_empty((total, 3, min(n, self.num_heads - head), self.head_dim))
+            for head in range(0, self.num_heads, n)
+        ]
+        for start in range(0, total, _LONG_CLIP_PROJECTION_ROWS):
+            stop = min(start + _LONG_CLIP_PROJECTION_ROWS, total)
+            packed, _ = self.qkv_proj(x[start:stop])
+            packed = packed.view(stop - start, 3, self.num_heads, self.head_dim)
+            for index, group in enumerate(groups):
+                group[start:stop].copy_(packed[:, :, index * n : (index + 1) * n])
+            del packed, group
+
+        results = []
+        while groups:
+            q, k, v = groups.pop().unbind(dim=1)
+            results.append(
+                self._attend(
+                    x,
+                    q,
+                    k,
+                    v,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                    ulysses_active=False,
+                    ring_active=False,
+                )
+            )
+            del q, k, v
+
+        results.reverse()
+        out = torch.empty_like(x)
+        for start in range(0, total, _LONG_CLIP_PROJECTION_ROWS):
+            stop = min(start + _LONG_CLIP_PROJECTION_ROWS, total)
+            joined = torch.cat([part[start:stop] for part in results], dim=-1)
+            projected, _ = self.out_proj(joined)
+            out[start:stop].copy_(projected)
+            del joined, projected
+        return out
+
     def _forward_mps_streamed_attention(
         self,
         x: torch.Tensor,
@@ -1289,6 +1355,38 @@ class MiniMaxH3Attention(nn.Module):
                 max_seqlen=max_seqlen,
             )
 
+        if (
+            envs.MINIMAX_H3_GROUPED_ATTENTION
+            and envs.MINIMAX_H3_LONG_CLIP
+            and x.is_cuda
+            # Small head groups can change SDPA's reduction at short lengths.
+            # Leave those requests on the original kernel shape.
+            and x.shape[0] >= 2 * _LONG_CLIP_PROJECTION_ROWS
+            and x.dtype == _BF16_DTYPE
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.tp_size == 1
+            and not ulysses_active
+            and not ring_active
+            and x_prequant is None
+            and rope_cache is not None
+            and cu_seqlens_host is not None
+            and self.prefix.startswith("blocks.")
+        ):
+            _minimax_h3_bind_attention_backend(self, x.dtype)
+            if (
+                self._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+                and self._attention_impl.schedule.dense_backend == "torch_sdpa"
+            ):
+                return self._forward_grouped_attention(
+                    x,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                )
+
         total = x.shape[0]
         qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
@@ -1423,7 +1521,7 @@ class MiniMaxH3Attention(nn.Module):
             ring_active=ring_active,
             gate_compress=gate_compress,
         )
-        return out.reshape(total, self.num_heads * self.head_dim)
+        return out.reshape(total, q.shape[1] * self.head_dim)
 
     _attend_eager = torch.compiler.disable(_attend)
 
