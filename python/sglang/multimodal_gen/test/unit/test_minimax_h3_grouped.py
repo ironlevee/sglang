@@ -2,7 +2,10 @@
 """Compare the two H3 attention schedules with synthetic inputs and no weights."""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -19,7 +22,47 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     MiniMaxH3MLP,
     _LONG_CLIP_PROJECTION_ROWS,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding import (
+    _save_host_video,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+
+class TestHostExport(unittest.TestCase):
+    def test_host_frames_match_one_shot_file_with_stereo_and_tail(self):
+        from sglang.multimodal_gen.runtime.entrypoints.utils import (
+            DataType,
+            post_process_sample,
+        )
+
+        batch = SimpleNamespace(
+            fps=24, data_type=DataType.VIDEO, output_compression=50, x264_preset=None
+        )
+        torch.manual_seed(5090)
+        audio = torch.zeros(2, 13000)
+        raw = torch.randn(1, 3, 13, 64, 96)
+        lengths = []
+
+        def finish(x, *, runtime_owned):
+            self.assertFalse(runtime_owned)
+            lengths.append(x.shape[2])
+            return (x * 0.5 + 0.5).clamp(0, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = (Path(tmp) / name for name in ("full.mp4", "parts.mp4"))
+            post_process_sample(
+                (finish(raw, runtime_owned=False)[0], audio),
+                batch.data_type,
+                batch.fps,
+                save_file_path=str(a),
+                output_compression=batch.output_compression,
+                audio_sample_rate=24000,
+            )
+            paths = _save_host_video(raw, finish, batch, str(b), audio, 24000)
+            self.assertEqual(lengths, [13, 4, 4, 4, 1])
+            self.assertEqual(paths, [str(b)])
+            self.assertTrue(a.stat().st_size > 0)
+            self.assertEqual(a.read_bytes(), b.read_bytes())
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

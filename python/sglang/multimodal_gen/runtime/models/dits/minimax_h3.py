@@ -2032,7 +2032,9 @@ class MiniMaxH3FinalLayer(nn.Module):
             and not torch.compiler.is_compiling()
         ):
             # Keep fp32 projection precision without a full fp32 hidden state.
-            rows = _LONG_CLIP_PROJECTION_ROWS if x.is_cuda else _MPS_MLP_TOKEN_CHUNK_SIZE
+            rows = (
+                _LONG_CLIP_PROJECTION_ROWS if x.is_cuda else _MPS_MLP_TOKEN_CHUNK_SIZE
+            )
             video = audio = None
             for start in range(0, x.shape[0], rows):
                 stop = min(start + rows, x.shape[0])

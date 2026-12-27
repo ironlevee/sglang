@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
 )
@@ -48,6 +49,55 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
 )
+
+
+def _save_host_video(
+    decoded: torch.Tensor,
+    finish_frames,
+    batch: Req,
+    path: str,
+    audio: torch.Tensor,
+    audio_sample_rate: int,
+) -> list[str]:
+    """Preserve normal MP4 conversion without full-size fp32 temporaries.
+
+    Only file-only requests already eligible for streaming can take this
+    fallback. The decoder still owns one host tensor. Retain just uint8
+    output frames and process at most four frames of float data at once.
+    """
+    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+        MaterializedOutput,
+        save_materialized_output,
+    )
+
+    pixels = None
+    written = 0
+    for part in decoded.split(4, dim=2):
+        ready = finish_frames(part, runtime_owned=False)[0]
+        if pixels is None:
+            height, width = ready.shape[-2:]
+            pixels = torch.empty(
+                (decoded.shape[2], height, width, 3), dtype=torch.uint8, device="cpu"
+            )
+        # Match _sample_to_uint8_frames, packing directly into one THWC
+        # allocation so transient float buffers can be reused across batches.
+        stop = written + ready.shape[1]
+        pixels[written:stop].copy_((ready * 255).clamp_(0, 255).permute(1, 2, 3, 0))
+        written = stop
+        del ready
+    if pixels is None or written != decoded.shape[2]:
+        raise RuntimeError("H3 host export frame count mismatch")
+    save_materialized_output(
+        MaterializedOutput(
+            sample=None, frames=list(pixels.numpy()), audio=audio, fps=batch.fps
+        ),
+        batch.data_type,
+        path,
+        audio_sample_rate=audio_sample_rate,
+        output_compression=batch.output_compression,
+        x264_preset=batch.x264_preset,
+    )
+    return [path]
 
 
 def _required_tensor(value, path: str) -> torch.Tensor:
@@ -518,6 +568,22 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     if stream is not None:
                         stream.abort()
                     raise
+                if (
+                    output_file_paths is None
+                    and streamed_output_path is not None
+                    and decoded.device.type == "cpu"
+                    and envs.MINIMAX_H3_LONG_CLIP
+                    and envs.MINIMAX_H3_GROUPED_ATTENTION
+                ):
+                    with measure_h3_phase("host_export"):
+                        output_file_paths = _save_host_video(
+                            decoded,
+                            finish_frames,
+                            batch,
+                            streamed_output_path,
+                            output_audio_waveform[0],
+                            audio_sample_rate,
+                        )
                 if output_file_paths is None:
                     # callbacks borrow slices of decoded; only the final output owns it
                     with measure_h3_phase("finish_frames"):
